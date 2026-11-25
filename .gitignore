@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+settings.json
+cache/
+*.log
+.vscode/
+.idea/
