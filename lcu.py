@@ -223,53 +223,88 @@ class LCU:
 
     def apply_rune_page(self, name: str, primary_style: int, sub_style: int,
                         perk_ids: list, fallback_perk_ids: list | None = None):
-        """Crea (o reutiliza) una página 'BA:' y la deja como actual.
+        """Aplica la página SIN destruir el estado actual si algo falla.
 
-        Si no hay hueco libre, sobrescribe la página actual (editable).
-        Devuelve {"mode": "creada"|"sobrescrita"} o lanza LcuError.
+        Orden seguro (importante al final del draft, cuando el cliente
+        bloquea la edición de perks):
+        1) si ya existe una página 'BA:' → se actualiza EN ELLA (PUT)
+        2) si no → se crea (POST); sin hueco → se sobrescribe la actual
+        3) solo DESPUÉS de un cambio exitoso se borran 'BA:' sobrantes
+
+        Así, si el cliente rechaza la escritura (p. ej. al lanzarse la
+        partida), tu página anterior queda intacta en vez de quedarte
+        a medias. Devuelve {"mode": "actualizada"|"creada"|"sobrescrita"}
+        o lanza LcuError.
         """
         st, pages = self.request("GET", "/lol-perks/v1/pages")
         if st != 200 or not isinstance(pages, list):
             raise LcuError("no pude leer tus páginas de runas", st)
 
-        ours = [p for p in pages
-                if p.get("isEditable", True) and str(p.get("name", "")).startswith(NAME_PREFIX)]
-        for p in ours:
-            self.request("DELETE", f"/lol-perks/v1/pages/{p.get('id')}")
-
-        others = [p for p in pages
+        # las páginas temporales del champ select no cuentan como hueco ni
+        # se tocan (el cliente las gestiona solo)
+        real = [p for p in pages if not p.get("isTemporary")]
+        ours = [p for p in real
+                if p.get("isEditable", True)
+                and str(p.get("name", "")).startswith(NAME_PREFIX)]
+        others = [p for p in real
                   if p not in ours and p.get("isEditable", True)]
-        st, inv = self.request("GET", "/lol-perks/v1/inventory")
-        owned = int(inv.get("ownedPageCount", 2)) if isinstance(inv, dict) else 2
 
         body = {"name": name, "primaryStyleId": primary_style,
                 "subStyleId": sub_style, "selectedPerkIds": list(perk_ids),
                 "current": True}
 
+        def try_write(method, path):
+            st2, resp = self.request(method, path, body)
+            if st2 == 400 and fallback_perk_ids and \
+                    list(fallback_perk_ids) != list(perk_ids):
+                body["selectedPerkIds"] = list(fallback_perk_ids)
+                st2, resp = self.request(method, path, body)
+            return st2, resp
+
+        # 1) reutilizar nuestra propia página 'BA:' (sin borrar nada antes)
+        if ours:
+            st2, resp = try_write("PUT", f"/lol-perks/v1/pages/{ours[0]['id']}")
+            if st2 not in (200, 201, 204):
+                # fallo no destructivo: la página anterior sigue intacta
+                raise LcuError(f"el cliente rechazó la página "
+                               f"(¿se lanzó la partida?): {_fmt_resp(resp)}",
+                               st2)
+            self._ensure_current(ours[0])
+            self._cleanup_extra_ours(ours[1:])
+            return {"mode": "actualizada"}
+
+        # 2) sin página propia: crear si hay hueco
+        st, inv = self.request("GET", "/lol-perks/v1/inventory")
+        owned = int(inv.get("ownedPageCount", 2)) if isinstance(inv, dict) else 2
         if len(others) < owned:
-            st, resp = self.request("POST", "/lol-perks/v1/pages", body)
-            if st in (200, 201):
+            st2, resp = try_write("POST", "/lol-perks/v1/pages")
+            if st2 in (200, 201):
                 self._ensure_current(resp)
                 return {"mode": "creada"}
-            if st == 400 and fallback_perk_ids and list(fallback_perk_ids) != list(perk_ids):
-                body["selectedPerkIds"] = list(fallback_perk_ids)
-                st, resp = self.request("POST", "/lol-perks/v1/pages", body)
-                if st in (200, 201):
-                    self._ensure_current(resp)
-                    return {"mode": "creada"}
-            raise LcuError(f"el cliente rechazó la página: {_fmt_resp(resp)}", st)
+            raise LcuError(f"el cliente rechazó la página "
+                           f"(¿se lanzó la partida?): {_fmt_resp(resp)}", st2)
 
-        # Sin hueco: sobrescribir la página actual (como hacen Blitz/DPM)
+        # 3) sin hueco: sobrescribir la página actual (editable, como Blitz)
         st, cur = self.request("GET", "/lol-perks/v1/currentpage")
         if st == 200 and isinstance(cur, dict) and cur.get("isEditable"):
-            st, resp = self.request("PUT", f"/lol-perks/v1/pages/{cur.get('id')}", body)
-            if st in (200, 201, 204):  # el LCU devuelve 201 al actualizar
+            st2, resp = try_write("PUT", f"/lol-perks/v1/pages/{cur.get('id')}")
+            if st2 in (200, 201, 204):
                 self._ensure_current(cur)
                 return {"mode": "sobrescrita"}
-            raise LcuError(f"no pude sobrescribir la página actual: {_fmt_resp(resp)}", st)
+            raise LcuError(f"no pude sobrescribir la página actual: "
+                           f"{_fmt_resp(resp)}", st2)
         raise LcuError("no hay hueco para una página nueva: "
                        "borra una página de runas en el cliente "
-                       f"(o renombra una a '{NAME_PREFIX} ...') para que la app la recicle)")
+                       f"(o renombra una a '{NAME_PREFIX} ...') para que "
+                       "la app la recicle)")
+
+    def _cleanup_extra_ours(self, extra_pages):
+        """Borra páginas 'BA:' sobrantes SOLO tras un cambio exitoso."""
+        for p in extra_pages:
+            try:
+                self.request("DELETE", f"/lol-perks/v1/pages/{p.get('id')}")
+            except LcuError:
+                pass
 
     def _ensure_current(self, page):
         if isinstance(page, dict) and page.get("current"):

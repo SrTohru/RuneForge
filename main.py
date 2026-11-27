@@ -178,6 +178,7 @@ class App:
         self._search_icon_key = None
         self._suppress_focus_list = False
         self._poll_interval = 4.0      # adaptativo: 2 s en champ select
+        self.search_button = None
 
         self._current = None           # (build, meta) mostrado
         self.session = None            # info de champ select
@@ -293,8 +294,9 @@ class App:
         self.lane_var = tk.StringVar(value="Auto")
         self._dark_option(search, self.lane_var,
                           list(MANUAL_LANES.keys()), width=8).pack(side="left")
-        self._gold_button(search, "Ver build",
-                          self._on_manual).pack(side="left", padx=10)
+        self.search_button = self._gold_button(search, "Ver build",
+                                               self._on_manual)
+        self.search_button.pack(side="left", padx=10)
 
         # lista flotante de sugerencias del autocompletado
         self.suggest_lb = tk.Listbox(
@@ -983,19 +985,32 @@ class App:
                                "(elígelo de la lista de sugerencias).", C_ERR))
             return
         lane = MANUAL_LANES.get(self.lane_var.get())
+        # feedback inmediato: sin esto, 1-3 s de descarga parecen "no hace nada"
+        self.search_button.configure(state="disabled")
+        self.q.put(("log", f"Descargando build de "
+                           f"{self.static.name(key)}…", C_MUTED))
         threading.Thread(target=self._manual_worker, args=(key, lane),
                          daemon=True).start()
 
     def _manual_worker(self, key: int, lane: str | None):
-        build = self._get_build(key, lane)
-        if not build:
-            return
-        enemies = (self.session or {}).get("enemies") or []
-        decision = shard_decision(self.static, enemies) if enemies else None
-        self._ensure_icons(build, key, enemies)
-        self.q.put(("build", build,
-                    {"champ_key": key, "lane": lane, "enemies": enemies,
-                     "decision": decision, "manual": True}))
+        try:
+            build = self._get_build(key, lane)
+            if build:
+                enemies = (self.session or {}).get("enemies") or []
+                decision = shard_decision(self.static, enemies) \
+                    if enemies else None
+                self._ensure_icons(build, key, enemies)
+                self.q.put(("build", build,
+                            {"champ_key": key, "lane": lane,
+                             "enemies": enemies, "decision": decision,
+                             "manual": True}))
+                self.q.put(("log", f"Build de {self.static.name(key)} "
+                                   f"cargada.", C_OK))
+        except Exception:
+            msg = traceback.format_exc(limit=2).replace("\n", " ")[:200]
+            self.q.put(("log", f"Error buscando la build: {msg}", C_ERR))
+        finally:
+            self.q.put(("search_done", None))
 
     def _on_apply(self, kind: str):
         if not self._current:
@@ -1004,15 +1019,20 @@ class App:
                          daemon=True).start()
 
     def _apply_button_worker(self, kind: str):
-        build, meta = self._current
-        decision = meta.get("decision")
-        ok, msg, applied = self._apply_page(
-            build, kind, decision, meta["champ_key"],
-            LANE_LABELS.get(meta.get("lane"), "General"))
-        if ok:
-            self.manual_pick = True   # no pisar la elección manual del usuario
-            self.applied = applied
-        self.q.put(("apply", {"ok": ok, "msg": msg, "kind": kind}))
+        try:
+            build, meta = self._current
+            decision = meta.get("decision")
+            ok, msg, applied = self._apply_page(
+                build, kind, decision, meta["champ_key"],
+                LANE_LABELS.get(meta.get("lane"), "General"))
+            if ok:
+                self.manual_pick = True   # no pisar la elección manual
+                self.applied = applied
+            self.q.put(("apply", {"ok": ok, "msg": msg, "kind": kind}))
+        except Exception:
+            msg = traceback.format_exc(limit=2).replace("\n", " ")[:200]
+            self.q.put(("apply", {"ok": False, "msg": f"error: {msg}",
+                                  "kind": kind}))
 
     def _on_itemset(self):
         if not self._current:
@@ -1034,11 +1054,18 @@ class App:
     # ------------------------------------------------------------- bomba UI
 
     def _pump(self):
-        try:
-            while True:
-                self._handle(self.q.get_nowait())
-        except queue.Empty:
-            pass
+        while True:
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                break  # cola vacía: fin de esta pasada
+            try:
+                self._handle(msg)
+            except Exception:
+                # un error de render nunca debe matar la bomba de la UI
+                # (queue.Empty se maneza arriba, no llega aquí)
+                tb = traceback.format_exc(limit=2).replace("\n", " ")[:200]
+                self.log_var.set(f"Error interno (UI): {tb}")
         self.root.after(150, self._pump)
 
     def _handle(self, msg):
@@ -1112,6 +1139,13 @@ class App:
         elif kind == "log":
             _, text, color = msg
             self.log_var.set(text)
+
+        elif kind == "search_done":
+            if self.search_button:
+                try:
+                    self.search_button.configure(state="normal")
+                except Exception:
+                    pass
 
         elif kind == "search_icon":
             key = msg[1]
